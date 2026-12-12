@@ -1,7 +1,9 @@
 # Self-test workflow for veritooling.
 #
 # Tests the sorry-delta and verification-delta-report actions using
-# synthetic test data. Does not require a Lean environment.
+# synthetic test data, lints the workflows with actionlint, and checks that
+# claimcheck.yml skips cleanly without an API key. Does not require a Lean
+# environment.
 
 name: Self Test
 
@@ -153,3 +155,41 @@ jobs:
           print('PASS')
           "
         shell: bash
+
+  lint-workflows:
+    name: Lint workflows (actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Also lints the example callers, which are workflows in all but location.
+      - name: Run actionlint
+        uses: docker://rhysd/actionlint:1.7.7
+        with:
+          args: -color .github/workflows/claimcheck.yml .github/workflows/lean-build-audit.yml .github/workflows/verification-comment.yml .github/workflows/self-test.yml .github/workflows/python-tools.yml examples/claimcheck-lean-ci.yml
+
+  # claimcheck.yml without ANTHROPIC_API_KEY must skip the LLM step and pass,
+  # without needing a Lean project.
+  test-claimcheck-no-key:
+    name: Test claimcheck (no API key)
+    uses: ./.github/workflows/claimcheck.yml
+    permissions:
+      contents: read
+    with:
+      docstring-requirements: true
+
+  verify-claimcheck-no-key:
+    name: Verify claimcheck skipped
+    needs: test-claimcheck-no-key
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify outputs
+        shell: bash
+        env:
+          RAN: ${{ needs.test-claimcheck-no-key.outputs.ran }}
+          EXIT_CODE: ${{ needs.test-claimcheck-no-key.outputs.exit-code }}
+        run: |
+          echo "ran=$RAN exit-code=$EXIT_CODE"
+          [ "$RAN" = "false" ] || { echo "FAIL: expected ran=false"; exit 1; }
+          [ -z "$EXIT_CODE" ] || { echo "FAIL: expected empty exit-code"; exit 1; }

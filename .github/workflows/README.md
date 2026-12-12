@@ -7,7 +7,8 @@ into a pull-request comment. Reference them from your own repository with
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
 | `lean-build-audit.yml` | your `pull_request`/`push` job | Build the project and generate audit artifacts (sorry manifest, optional specs delta). |
-| `verification-comment.yml` | `workflow_run` after the build | Read those artifacts and post the verification-delta comment. |
+| `verification-comment.yml` | `workflow_run` after the build | Read those artifacts and post the verification-delta comment (and, optionally, the claimcheck report). |
+| `claimcheck.yml` | your `pull_request`/`push` job | Advisory LLM check that theorem statements match their English requirements. See [Claimcheck](#claimcheck). |
 | `self-test.yml` | this repo only | Internal CI for veritooling; not for consumers. |
 
 The two run as separate jobs by design. The build runs untrusted PR code with no
@@ -132,3 +133,104 @@ directory: [`sorry-audit`](../../actions/sorry-audit),
 [`sorry-audit`](../../actions/sorry-audit) action. If you need the audit to share
 a job with other steps (e.g. a doc-site build on the same `lake build`), drop
 that action into your own job instead of calling the whole workflow.
+
+## Claimcheck
+
+`claimcheck.yml` runs [claimcheck](https://github.com/Beneficial-AI-Foundation/claimcheck)
+in Lean mode. For each theorem it asks one model to translate the Lean
+statement into English without seeing the requirement, then asks a second model
+whether that translation matches the requirement. Each theorem comes out
+**confirmed** or **disputed**.
+
+The job builds the project with `leanprover/lean-action` (as `lean-build-audit.yml`
+does), extracts declarations with probe-lean via the
+[`sorry-audit-probe`](../../actions/sorry-audit-probe) action, installs claimcheck
+from git, and runs it. The markdown report goes to the job's step summary, and
+the JSON and markdown reports are uploaded as the `claimcheck-report` artifact.
+
+**It is a triage aid, not a gate.** Both steps are LLM judgements: a disputed
+theorem may be fine (the translation lost a nuance), and a confirmed one may
+still be wrong (both models missed the same gap). Use the report to decide which
+statements a human should read closely. `fail-on-disputed` exists, but leave it
+off unless you accept occasional false failures.
+
+### Setup
+
+1. Add `ANTHROPIC_API_KEY` as an organization or repository Actions secret.
+2. Commit a requirements file, CSV `theorem,requirement` (with that header row)
+   or JSON `[{"theorem": "...", "requirement": "..."}]`, or set
+   `docstring-requirements: true` to use each theorem's docstring.
+3. Add a job to your build workflow and pass the secret explicitly:
+
+```yaml
+jobs:
+  claimcheck:
+    uses: Beneficial-AI-Foundation/veritooling/.github/workflows/claimcheck.yml@v1
+    permissions:
+      contents: read
+    with:
+      requirements-file: requirements.csv
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+```
+
+A full caller is in [`examples/claimcheck-lean-ci.yml`](../../examples/claimcheck-lean-ci.yml).
+
+When the secret is not available (pull requests from forks never receive
+secrets, or the repo has not set it) the job skips the build and the LLM step,
+writes a "Claimcheck skipped" note to the step summary, and succeeds.
+
+To also post the report as a PR comment, set `claimcheck-artifact-name` in your
+`verification-comment.yml` caller. The comment is posted from the `workflow_run`
+job, like the verification delta, so the build job keeps read-only permissions:
+
+```yaml
+jobs:
+  comment:
+    uses: Beneficial-AI-Foundation/veritooling/.github/workflows/verification-comment.yml@v1
+    with:
+      claimcheck-artifact-name: claimcheck-report
+```
+
+That comment job expects the claimcheck job to be in the workflow named under
+`workflow_run.workflows` (e.g. `Lean CI`). The verification-delta job in the
+same workflow still expects the `lean-build-audit.yml` artifacts.
+
+### Inputs
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `requirements-file` | `""` | CSV or JSON requirements, relative to the repository root. Set this or `docstring-requirements`. |
+| `docstring-requirements` | `false` | Use each theorem's docstring as its requirement. |
+| `include` | `""` | Only check theorems whose source path matches this glob. |
+| `theorems` | `""` | Only check these theorems (comma-separated). |
+| `budget` | `15000` | Context budget per theorem (statement plus dependencies). |
+| `max-depth` | `""` | Maximum dependency depth to include as context. |
+| `stop-at-file` | `""` | Do not follow dependencies into this file. |
+| `informalize-model` | `""` | Model that back-translates the statement. Empty uses claimcheck's default. |
+| `compare-model` | `""` | Model that compares translation and requirement. Empty uses claimcheck's default. |
+| `fail-on-disputed` | `false` | Fail the job if any theorem is disputed. |
+| `claimcheck-ref` | `main` | Branch, tag or SHA of claimcheck to install. Pin it for reproducible runs. |
+| `probe-lean-ref` | `main` | Git ref for probe-lean. |
+| `probe-extract-args` | `""` | Extra `probe-lean extract` arguments, e.g. `--library MyLib`. |
+| `lake-package-directory` | `.` | Directory containing the Lake package. |
+| `lean-build-args` | `""` | Extra arguments for `lake build`. |
+| `artifact-name` | `claimcheck-report` | Name of the uploaded report artifact. |
+
+| Secret | Required | Description |
+|--------|----------|-------------|
+| `ANTHROPIC_API_KEY` | no | Passed only to the claimcheck step, as an environment variable. Without it the check is skipped. |
+
+Outputs: `ran` (`true`/`false`) and `exit-code` (claimcheck's exit code: 0 ok,
+1 disputed with `fail-on-disputed`, 2 error; empty when skipped). A claimcheck
+error (exit 2) fails the job.
+
+### Cost
+
+Each checked theorem costs two model calls: one back-translation and one
+comparison. Input size per call is bounded by `budget` (the statement plus the
+dependency context). The job runs on every push and PR it is triggered by, so on
+a large project narrow it with `include` or `theorems`, or trigger it less often
+(e.g. only on `pull_request`). The job also does its own `lake build`, separate
+from the audit job's. lean-action's Mathlib cache avoids rebuilding Mathlib,
+but the project itself is compiled again.

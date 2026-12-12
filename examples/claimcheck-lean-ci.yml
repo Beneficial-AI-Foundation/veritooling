@@ -1,0 +1,61 @@
+# Example: Lean CI with a claimcheck spec-faithfulness job
+#
+# Copy to .github/workflows/lean-ci.yml in your Lean repo.  It runs the usual
+# build + sorry audit, and next to it claimcheck, which asks an LLM whether each
+# listed theorem states what its English requirement says.
+#
+# Setup:
+#   1. Add ANTHROPIC_API_KEY as an organization or repository secret
+#      (Settings > Secrets and variables > Actions).  Without it the claimcheck
+#      job is skipped (with a notice) and passes, e.g. on fork PRs.
+#   2. Commit a requirements file.  CSV with a header row:
+#
+#        theorem,requirement
+#        MyProject.encrypt_decrypt,"Decrypting a ciphertext with the right key returns the plaintext."
+#        MyProject.sort_sorted,"The output of sort is in non-decreasing order."
+#
+#      or JSON: [{"theorem": "...", "requirement": "..."}].  Alternatively set
+#      `docstring-requirements: true` to use each theorem's docstring.
+#
+# Optional PR comment: in the workflow_run comment workflow (see
+# pqxdh-verification-comment.yml / the README), set claimcheck-artifact-name:
+#
+#   jobs:
+#     comment:
+#       uses: Beneficial-AI-Foundation/veritooling/.github/workflows/verification-comment.yml@v1
+#       with:
+#         claimcheck-artifact-name: claimcheck-report
+#
+# Until claimcheck.yml is in a v1 release, reference it as
+# ...claimcheck.yml@claude/claimcheck-workflow instead of @v1.
+
+name: Lean CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: Beneficial-AI-Foundation/veritooling/.github/workflows/lean-build-audit.yml@v1
+    permissions:
+      contents: read
+      actions: write
+    with:
+      sorry-backend: probe
+
+  claimcheck:
+    uses: Beneficial-AI-Foundation/veritooling/.github/workflows/claimcheck.yml@v1
+    permissions:
+      contents: read
+    with:
+      requirements-file: requirements.csv
+      # Optional knobs:
+      # include: "MyProject/Spec/**"          # only theorems from these files
+      # theorems: MyProject.encrypt_decrypt   # or an explicit list
+      # budget: 15000                         # context budget per theorem
+      # fail-on-disputed: false               # keep it advisory (default)
+      # claimcheck-ref: main                  # pin a claimcheck tag or SHA
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
