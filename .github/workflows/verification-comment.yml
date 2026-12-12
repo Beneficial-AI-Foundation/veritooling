@@ -151,24 +151,47 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # The artifact comes from an untrusted build: validate the PR number and
-      # cap the report at GitHub's comment size limit.
+      # The artifact comes from an untrusted build (a fork PR controls its own
+      # copy of the build workflow), so its pr-number.txt is not trusted.  The
+      # PR is the open PR in this repo whose head is the run's head repo,
+      # branch and SHA, as reported by workflow_run and the API.  The artifact's
+      # number is only cross-checked.
+      - name: Find pull request
+        id: pr
+        if: steps.download.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+        run: |
+          PR_NUM=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f "head=$HEAD_OWNER:$HEAD_BRANCH" -f per_page=100 \
+            | jq -r --arg sha "$HEAD_SHA" --arg repo "$HEAD_REPO" \
+                '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo) | .number][0] // empty')
+          if [ -z "$PR_NUM" ]; then
+            echo "::notice::No open PR in $REPO has head $HEAD_REPO@$HEAD_SHA (pushed again or closed?); not posting."
+            exit 0
+          fi
+          if [ -f claimcheck/pr-number.txt ] && [ "$(cat claimcheck/pr-number.txt)" != "$PR_NUM" ]; then
+            echo "::warning::Artifact names a different PR than the run's head; using #$PR_NUM from workflow_run metadata."
+          fi
+          echo "number=$PR_NUM" >> "$GITHUB_OUTPUT"
+
+      # Cap the report at GitHub's comment size limit.
       - name: Prepare comment
         id: prep
-        if: steps.download.outcome == 'success'
+        if: steps.pr.outputs.number != ''
         shell: bash
         env:
           RUN_URL: ${{ github.event.workflow_run.html_url }}
         run: |
-          if [ ! -f claimcheck/pr-number.txt ] || [ ! -f claimcheck/claimcheck.md ]; then
-            echo "No PR number or markdown report in the artifact; nothing to post."
+          if [ ! -f claimcheck/claimcheck.md ]; then
+            echo "No markdown report in the artifact; nothing to post."
             echo "post=false" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-          PR_NUM=$(cat claimcheck/pr-number.txt)
-          if ! [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
-            echo "::error::Invalid PR number: $PR_NUM"
-            exit 1
           fi
           {
             echo "## Claimcheck (advisory)"
@@ -183,7 +206,6 @@ jobs:
               echo "_Report truncated. The full report is in the run's step summary and artifact: ${RUN_URL}_"
             fi
           } > .claimcheck-comment.md
-          echo "number=$PR_NUM" >> "$GITHUB_OUTPUT"
           echo "post=true" >> "$GITHUB_OUTPUT"
 
       - name: Post PR comment
@@ -191,5 +213,5 @@ jobs:
         uses: marocchino/sticky-pull-request-comment@v2
         with:
           header: claimcheck
-          number: ${{ steps.prep.outputs.number }}
+          number: ${{ steps.pr.outputs.number }}
           path: .claimcheck-comment.md

@@ -142,11 +142,23 @@ statement into English without seeing the requirement, then asks a second model
 whether that translation matches the requirement. Each theorem comes out
 **confirmed** or **disputed**.
 
-The job builds the project with `leanprover/lean-action` (as `lean-build-audit.yml`
-does), extracts declarations with probe-lean via the
-[`sorry-audit-probe`](../../actions/sorry-audit-probe) action, installs claimcheck
-from git, and runs it. The markdown report goes to the job's step summary, and
-the JSON and markdown reports are uploaded as the `claimcheck-report` artifact.
+The workflow runs three jobs, so that the API key never shares a runner with
+repository code:
+
+1. **check-key** validates the inputs and checks whether `ANTHROPIC_API_KEY` is
+   set. It runs no repository code.
+2. **extract** (no secrets) builds the project with `leanprover/lean-action` (as
+   `lean-build-audit.yml` does) and extracts declarations with probe-lean via the
+   [`sorry-audit-probe`](../../actions/sorry-audit-probe) action. A Lake build runs
+   lakefile and dependency code, so this job is treated as untrusted. It uploads
+   the probe JSON, the requirements file and the package's `.lean` sources as the
+   `claimcheck-report-input` artifact.
+3. **claimcheck** starts on a fresh runner. It installs claimcheck from
+   `claimcheck-ref`, then downloads that artifact as data: no checkout, and
+   nothing from it is executed. It drops probe entries whose source path is
+   absolute or contains `..`, then runs claimcheck with the key in its
+   environment. The markdown report goes to the step summary, and the JSON and
+   markdown reports are uploaded as the `claimcheck-report` artifact.
 
 **It is a triage aid, not a gate.** Both steps are LLM judgements: a disputed
 theorem may be fine (the translation lost a nuance), and a confirmed one may
@@ -177,12 +189,15 @@ jobs:
 A full caller is in [`examples/claimcheck-lean-ci.yml`](../../examples/claimcheck-lean-ci.yml).
 
 When the secret is not available (pull requests from forks never receive
-secrets, or the repo has not set it) the job skips the build and the LLM step,
-writes a "Claimcheck skipped" note to the step summary, and succeeds.
+secrets, or the repo has not set it) the build and claimcheck jobs are skipped,
+a "Claimcheck skipped" note goes to the step summary, and the workflow succeeds.
 
 To also post the report as a PR comment, set `claimcheck-artifact-name` in your
 `verification-comment.yml` caller. The comment is posted from the `workflow_run`
-job, like the verification delta, so the build job keeps read-only permissions:
+job, like the verification delta, so the build job keeps read-only permissions.
+The target PR is the open PR whose head matches the run's head repository,
+branch and SHA, taken from `workflow_run` metadata and the API, not from the
+artifact:
 
 ```yaml
 jobs:
@@ -213,16 +228,19 @@ same workflow still expects the `lean-build-audit.yml` artifacts.
 | `claimcheck-ref` | `main` | Branch, tag or SHA of claimcheck to install. Pin it for reproducible runs. |
 | `probe-lean-ref` | `main` | Git ref for probe-lean. |
 | `probe-extract-args` | `""` | Extra `probe-lean extract` arguments, e.g. `--library MyLib`. |
+| `include-dependency-sources` | `false` | Also ship `.lake/packages` Lean sources to the claimcheck job, for dependency context. Large for Mathlib projects. |
 | `lake-package-directory` | `.` | Directory containing the Lake package. |
 | `lean-build-args` | `""` | Extra arguments for `lake build`. |
-| `artifact-name` | `claimcheck-report` | Name of the uploaded report artifact. |
+| `artifact-name` | `claimcheck-report` | Name of the uploaded report artifact. The intermediate input artifact is `<artifact-name>-input`. |
 
 | Secret | Required | Description |
 |--------|----------|-------------|
-| `ANTHROPIC_API_KEY` | no | Passed only to the claimcheck step, as an environment variable. Without it the check is skipped. |
+| `ANTHROPIC_API_KEY` | no | Passed only to the claimcheck step, on a runner that never runs repository code. Without it the check is skipped. |
 
-Outputs: `ran` (`true`/`false`) and `exit-code` (claimcheck's exit code: 0 ok,
-1 disputed with `fail-on-disputed`, 2 error; empty when skipped). A claimcheck
+Outputs: `ran` (`true` only if claimcheck was actually invoked; `false` when
+skipped for lack of a key or when install, build or probe failed) and
+`exit-code` (claimcheck's exit code: 0 ok, 1 disputed with `fail-on-disputed`,
+2 error; empty when it did not run). A claimcheck
 error (exit 2) fails the job.
 
 ### Cost
@@ -231,6 +249,6 @@ Each checked theorem costs two model calls: one back-translation and one
 comparison. Input size per call is bounded by `budget` (the statement plus the
 dependency context). The job runs on every push and PR it is triggered by, so on
 a large project narrow it with `include` or `theorems`, or trigger it less often
-(e.g. only on `pull_request`). The job also does its own `lake build`, separate
-from the audit job's. lean-action's Mathlib cache avoids rebuilding Mathlib,
+(e.g. only on `pull_request`). The extract job also does its own `lake build`,
+separate from the audit job's. lean-action's Mathlib cache avoids rebuilding Mathlib,
 but the project itself is compiled again.
