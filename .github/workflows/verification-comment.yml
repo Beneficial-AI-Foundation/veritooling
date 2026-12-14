@@ -180,33 +180,19 @@ jobs:
           fi
           echo "number=$PR_NUM" >> "$GITHUB_OUTPUT"
 
-      # Cap the report at GitHub's comment size limit.
+      # The report is untrusted: its text is model output the PR author can
+      # steer through prompt injection, and a fork PR can upload any report.
+      # claimcheck builds it (src/lean/report.js); defang it here anyway so
+      # it can't @-mention, cross-reference, link or inject HTML under this
+      # token, then cap it at GitHub's comment size limit.
       - name: Prepare comment
         id: prep
         if: steps.pr.outputs.number != ''
-        shell: bash
-        env:
-          RUN_URL: ${{ github.event.workflow_run.html_url }}
-        run: |
-          if [ ! -f claimcheck/claimcheck.md ]; then
-            echo "No markdown report in the artifact; nothing to post."
-            echo "post=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          {
-            echo "## Claimcheck (advisory)"
-            echo
-            echo "LLM check that each Lean statement matches its English requirement."
-            echo "A disputed result means a human should compare the two; it is not a proof failure."
-            echo
-            head -c 60000 claimcheck/claimcheck.md
-            if [ "$(wc -c < claimcheck/claimcheck.md)" -gt 60000 ]; then
-              echo
-              echo
-              echo "_Report truncated. The full report is in the run's step summary and artifact: ${RUN_URL}_"
-            fi
-          } > .claimcheck-comment.md
-          echo "post=true" >> "$GITHUB_OUTPUT"
+        uses: Beneficial-AI-Foundation/veritooling/actions/claimcheck-comment@v1
+        with:
+          report-path: claimcheck/claimcheck.md
+          output-path: .claimcheck-comment.md
+          run-url: ${{ github.event.workflow_run.html_url }}
 
       - name: Post PR comment
         if: steps.prep.outputs.post == 'true'

@@ -34,3 +34,8 @@ def sorry_diff():
 @pytest.fixture
 def probe_to_manifest():
     return _load("sorry-audit-probe/probe-to-manifest.py", "probe_to_manifest")
+
+
+@pytest.fixture
+def claimcheck_comment():
+    return _load("claimcheck-comment/prepare-comment.py", "claimcheck_comment")

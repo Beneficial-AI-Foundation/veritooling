@@ -166,6 +166,32 @@ still be wrong (both models missed the same gap). Use the report to decide which
 statements a human should read closely. `fail-on-disputed` exists, but leave it
 off unless you accept occasional false failures.
 
+### Security model
+
+- **Secrets are isolated.** The extract job runs untrusted code (the Lake build)
+  without the key. The key goes only to the fresh claimcheck job, which reads
+  the extract job's output as data and executes none of it.
+- **Fork PRs get no secrets**, so claimcheck is skipped on them. Keep the
+  `pull_request` trigger; do not switch to `pull_request_target` to get the key
+  onto fork PRs, as that hands it to code the fork controls.
+- **Advisory only.** The PR author writes both the Lean statements and the
+  requirements the models read, so prompt injection can bias verdicts toward
+  "confirmed". Never make claimcheck a required check for untrusted
+  contributions.
+- **API path only.** The workflow calls the Anthropic API directly. Never pass
+  `--claude-code` or run claimcheck in an agent mode in CI: an agent with tools
+  turns a prompt injection into code execution next to the key.
+- **The PR comment is sanitised.** The comment job treats the report as
+  untrusted and runs it through
+  [`claimcheck-comment`](../../actions/claimcheck-comment), which defangs
+  `@`-mentions, issue references, raw HTML and links before posting.
+- **Pin `claimcheck-ref`** to a commit SHA for production use; the default
+  `main` installs whatever is on that branch, and that code runs with the key.
+- **Cost** is two model calls per theorem. Limit runs with path filters on the
+  caller's trigger (e.g. `on.pull_request.paths: ["**/*.lean"]`), narrow them
+  with `include` or `theorems`, and cap input per call with `budget`. See
+  [Cost](#cost).
+
 ### Setup
 
 1. Add `ANTHROPIC_API_KEY` as an organization or repository Actions secret.

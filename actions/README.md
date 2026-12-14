@@ -14,3 +14,4 @@ folder's README for how the pieces fit together.
 | [`specs-delta`](specs-delta/) | Generation | Detect specification-theorem changes. |
 | [`sorry-delta`](sorry-delta/) | Reporting | Diff sorry manifests and format the delta. |
 | [`verification-delta-report`](verification-delta-report/) | Reporting | Combine deltas into one PR comment. |
+| [`claimcheck-comment`](claimcheck-comment/) | Reporting | Defang and truncate a claimcheck report for the PR comment. |
