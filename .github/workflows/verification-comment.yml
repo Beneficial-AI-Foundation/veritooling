@@ -40,6 +40,14 @@ on:
         type: string
         required: false
         default: ""
+      claimcheck-artifact-name:
+        description: >
+          Name of the artifact uploaded by claimcheck.yml (normally
+          "claimcheck-report").  When set, its report is posted as a separate
+          sticky "Claimcheck" comment.  Empty (default) disables this.
+        type: string
+        required: false
+        default: ""
 
 jobs:
   report:
@@ -112,3 +120,84 @@ jobs:
           number: ${{ steps.pr.outputs.number }}
           hide: true
           hide_classify: OUTDATED
+
+  # Claimcheck report, if the build workflow also ran claimcheck.yml.  Kept as
+  # its own job so it neither depends on nor blocks the verification delta.
+  # It runs on a failed build too: fail-on-disputed fails the build on purpose,
+  # and that is when the report matters most.  No artifact (e.g. a fork PR,
+  # where the API key is unavailable and claimcheck was skipped) means no
+  # comment.
+  claimcheck:
+    name: Report Claimcheck
+    if: >-
+      inputs.claimcheck-artifact-name != '' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      (github.event.workflow_run.conclusion == 'success' ||
+       github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+
+    steps:
+      - name: Download claimcheck report
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.claimcheck-artifact-name }}
+          path: claimcheck
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The artifact comes from an untrusted build (a fork PR controls its own
+      # copy of the build workflow), so its pr-number.txt is not trusted.  The
+      # PR is the open PR in this repo whose head is the run's head repo,
+      # branch and SHA, as reported by workflow_run and the API.  The artifact's
+      # number is only cross-checked.
+      - name: Find pull request
+        id: pr
+        if: steps.download.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+        run: |
+          PR_NUM=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f "head=$HEAD_OWNER:$HEAD_BRANCH" -f per_page=100 \
+            | jq -r --arg sha "$HEAD_SHA" --arg repo "$HEAD_REPO" \
+                '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo) | .number][0] // empty')
+          if [ -z "$PR_NUM" ]; then
+            echo "::notice::No open PR in $REPO has head $HEAD_REPO@$HEAD_SHA (pushed again or closed?); not posting."
+            exit 0
+          fi
+          if [ -f claimcheck/pr-number.txt ] && [ "$(cat claimcheck/pr-number.txt)" != "$PR_NUM" ]; then
+            echo "::warning::Artifact names a different PR than the run's head; using #$PR_NUM from workflow_run metadata."
+          fi
+          echo "number=$PR_NUM" >> "$GITHUB_OUTPUT"
+
+      # The report is untrusted: its text is model output the PR author can
+      # steer through prompt injection, and a fork PR can upload any report.
+      # claimcheck builds it (src/lean/report.js); defang it here anyway so
+      # it can't @-mention, cross-reference, link or inject HTML under this
+      # token, then cap it at GitHub's comment size limit.
+      - name: Prepare comment
+        id: prep
+        if: steps.pr.outputs.number != ''
+        uses: Beneficial-AI-Foundation/veritooling/actions/claimcheck-comment@v1
+        with:
+          report-path: claimcheck/claimcheck.md
+          output-path: .claimcheck-comment.md
+          run-url: ${{ github.event.workflow_run.html_url }}
+
+      - name: Post PR comment
+        if: steps.prep.outputs.post == 'true'
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: claimcheck
+          number: ${{ steps.pr.outputs.number }}
+          path: .claimcheck-comment.md

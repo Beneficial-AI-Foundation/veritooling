@@ -1,0 +1,449 @@
+# Reusable workflow: Check that Lean theorem statements say what their English
+# requirements say, using claimcheck (https://github.com/Beneficial-AI-Foundation/claimcheck).
+#
+# claimcheck back-translates each Lean statement to English without seeing the
+# requirement (model A), then compares that translation with the requirement
+# (model B), and reports each theorem as confirmed or disputed.  It is an
+# advisory triage aid, not a proof check: treat "disputed" as "a human should
+# look at this", and "confirmed" as weak evidence, not a guarantee.
+#
+# Consumers call this from their own workflow:
+#
+#   jobs:
+#     claimcheck:
+#       uses: Beneficial-AI-Foundation/veritooling/.github/workflows/claimcheck.yml@v1
+#       with:
+#         requirements-file: requirements.csv
+#       secrets:
+#         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+#
+# Without ANTHROPIC_API_KEY (fork PRs, or a repo that has not configured it)
+# the build and the LLM step are skipped, the step summary says so, and the
+# workflow succeeds.
+#
+# Jobs, and why there are three:
+#   check-key   sees the secret only to test that it is non-empty.  Runs no
+#               repository code.
+#   extract     builds the project and runs probe-lean.  Building executes
+#               repository and dependency code (lakefiles, macros), so this job
+#               never sees the secret.  It uploads the probe JSON and the Lean
+#               sources as an artifact.
+#   claimcheck  a fresh runner that installs claimcheck from claimcheck-ref,
+#               then downloads that artifact as data only (no checkout, nothing
+#               from it is executed) and runs claimcheck with the key in env.
+
+name: Claimcheck
+
+on:
+  workflow_call:
+    inputs:
+      lake-package-directory:
+        description: "Directory containing the Lake package"
+        type: string
+        required: false
+        default: "."
+      requirements-file:
+        description: >
+          Requirements file, relative to the repository root: CSV with a
+          `theorem,requirement` header, or JSON `[{"theorem", "requirement"}]`.
+          Set this or docstring-requirements, not both.
+        type: string
+        required: false
+        default: ""
+      docstring-requirements:
+        description: "Use each theorem's docstring as its requirement instead of a requirements file"
+        type: boolean
+        required: false
+        default: false
+      include:
+        description: "Only check theorems whose source path matches this glob"
+        type: string
+        required: false
+        default: ""
+      theorems:
+        description: "Only check these theorems (comma-separated names)"
+        type: string
+        required: false
+        default: ""
+      budget:
+        description: "Context budget for the statement and its dependencies, per theorem"
+        type: number
+        required: false
+        default: 15000
+      max-depth:
+        description: "Maximum dependency depth to include as context (empty: claimcheck default)"
+        type: string
+        required: false
+        default: ""
+      stop-at-file:
+        description: "Do not follow dependencies into this file (empty: no limit)"
+        type: string
+        required: false
+        default: ""
+      informalize-model:
+        description: "Model for the back-translation step (empty: claimcheck default)"
+        type: string
+        required: false
+        default: ""
+      compare-model:
+        description: "Model for the comparison step (empty: claimcheck default)"
+        type: string
+        required: false
+        default: ""
+      claimcheck-ref:
+        description: "Git ref (branch, tag or SHA) of Beneficial-AI-Foundation/claimcheck to install"
+        type: string
+        required: false
+        default: "main"
+      probe-lean-ref:
+        description: "Git ref for probe-lean source"
+        type: string
+        required: false
+        default: "main"
+      probe-extract-args:
+        description: >
+          Extra arguments forwarded to `probe-lean extract`, e.g.
+          `--library MyLib` when the project also builds libraries whose
+          dependencies are not built here.  Empty analyzes every built module.
+        type: string
+        required: false
+        default: ""
+      include-dependency-sources:
+        description: >
+          Also ship the Lean sources of Lake dependencies (.lake/packages) to
+          the claimcheck job, for dependency context beyond the package itself.
+          Off by default: for Mathlib-based projects this is a large artifact.
+        type: boolean
+        required: false
+        default: false
+      fail-on-disputed:
+        description: "Fail the job when any theorem is disputed (default: advisory only)"
+        type: boolean
+        required: false
+        default: false
+      lean-build-args:
+        description: "Extra arguments for lake build (passed to lean-action)"
+        type: string
+        required: false
+        default: ""
+      artifact-name:
+        description: "Name of the uploaded report artifact"
+        type: string
+        required: false
+        default: "claimcheck-report"
+    secrets:
+      ANTHROPIC_API_KEY:
+        description: "Anthropic API key used by claimcheck.  Optional: without it the check is skipped."
+        required: false
+    outputs:
+      ran:
+        description: >
+          'true' if claimcheck was invoked; 'false' if it was skipped for lack
+          of an API key, or an earlier step (install, build, probe) failed
+        value: ${{ jobs.claimcheck.outputs.ran || 'false' }}
+      exit-code:
+        description: "claimcheck's exit code (0 ok, 1 disputed with fail-on-disputed, 2 error); empty if it did not run"
+        value: ${{ jobs.claimcheck.outputs.exit-code }}
+
+env:
+  LEAN_ABORT_ON_PANIC: 1
+
+jobs:
+  check-key:
+    name: Check inputs and API key
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      present: ${{ steps.key.outputs.present }}
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
+          DOCSTRING_REQUIREMENTS: ${{ inputs.docstring-requirements }}
+          PROJECT: ${{ inputs.lake-package-directory }}
+        run: |
+          if [ -n "$REQUIREMENTS_FILE" ] && [ "$DOCSTRING_REQUIREMENTS" = "true" ]; then
+            echo "::error::Set either requirements-file or docstring-requirements, not both."
+            exit 1
+          fi
+          if [ -z "$REQUIREMENTS_FILE" ] && [ "$DOCSTRING_REQUIREMENTS" != "true" ]; then
+            echo "::error::Set requirements-file, or docstring-requirements: true."
+            exit 1
+          fi
+          # Both paths are copied into the artifact relative to the repo root.
+          for p in "$PROJECT" "$REQUIREMENTS_FILE"; do
+            [ -n "$p" ] || continue
+            case "/$p/" in
+              //*|*/../*) echo "::error::Paths must be relative to the repository root, without '..': $p"; exit 1 ;;
+            esac
+          done
+
+      # Only a boolean leaves this step.
+      - name: Check for ANTHROPIC_API_KEY
+        id: key
+        shell: bash
+        env:
+          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [ "$HAS_KEY" = "true" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "present=false" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Claimcheck skipped::ANTHROPIC_API_KEY is not available to this run, so claimcheck was skipped."
+          {
+            echo "### Claimcheck skipped"
+            echo
+            echo "\`ANTHROPIC_API_KEY\` is not available to this run, so the Lean build and the"
+            echo "LLM check were skipped. This is expected on pull requests from forks, which"
+            echo "do not receive secrets. Otherwise, add \`ANTHROPIC_API_KEY\` as an"
+            echo "organization or repository secret and pass it to the workflow under \`secrets:\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Untrusted: runs repository and dependency code.  No secrets.
+  extract:
+    name: Build & extract
+    needs: check-key
+    if: needs.check-key.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check requirements file exists
+        if: inputs.requirements-file != ''
+        shell: bash
+        env:
+          REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
+        run: |
+          if [ ! -f "$REQUIREMENTS_FILE" ]; then
+            echo "::error::requirements-file not found: $REQUIREMENTS_FILE"
+            exit 1
+          fi
+
+      - name: Build Lean project
+        uses: leanprover/lean-action@v1
+        with:
+          build: true
+          test: false
+          lint: false
+          use-mathlib-cache: auto
+          build-args: ${{ inputs.lean-build-args }}
+          lake-package-directory: ${{ inputs.lake-package-directory }}
+
+      # Same probe-lean invocation as the sorry audit.  The sorry manifest it
+      # also writes goes to the runner's temp dir and is not used.
+      - name: Extract declarations (probe-lean)
+        id: probe
+        uses: Beneficial-AI-Foundation/veritooling/actions/sorry-audit-probe@v1
+        with:
+          project-path: ${{ inputs.lake-package-directory }}
+          probe-lean-ref: ${{ inputs.probe-lean-ref }}
+          extract-args: ${{ inputs.probe-extract-args }}
+          manifest-path: ${{ runner.temp }}/claimcheck-sorry-manifest.txt
+
+      # Stage only regular files, at their repo-relative paths: the probe JSON,
+      # the requirements file, Lake metadata, and Lean sources (not build
+      # outputs; dependency sources only on request).
+      - name: Stage claimcheck input
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.lake-package-directory }}
+          PROBE: ${{ steps.probe.outputs.probe-results }}
+          REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
+          INCLUDE_DEPS: ${{ inputs.include-dependency-sources }}
+        run: |
+          PROJECT="${PROJECT%/}"
+          STAGE="$RUNNER_TEMP/claimcheck-input"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          if [ "$INCLUDE_DEPS" = "true" ]; then
+            find "$PROJECT" \( -name .git -o -path '*/.lake/build' \) -prune -o -type f -name '*.lean' -print0
+          else
+            find "$PROJECT" \( -name .git -o -name .lake \) -prune -o -type f -name '*.lean' -print0
+          fi | xargs -0 -r cp --parents -t "$STAGE" --
+          for f in "$PROBE" "$REQUIREMENTS_FILE" "$PROJECT/lakefile.toml" \
+                   "$PROJECT/lean-toolchain" "$PROJECT/lake-manifest.json"; do
+            if [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ]; then
+              cp --parents -- "$f" "$STAGE"
+            fi
+          done
+          echo "Staged $(find "$STAGE" -type f | wc -l) files ($(du -sh "$STAGE" | cut -f1))"
+
+      - name: Upload claimcheck input
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}-input
+          path: ${{ runner.temp }}/claimcheck-input
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # Trusted: holds the key.  Never checks out or executes repository code; the
+  # extract job's artifact is read as data only, after claimcheck is installed.
+  claimcheck:
+    name: Claimcheck
+    needs: [check-key, extract]
+    if: needs.check-key.outputs.present == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      ran: ${{ steps.run.outputs.ran }}
+      exit-code: ${{ steps.run.outputs.exit-code }}
+
+    steps:
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install claimcheck
+        shell: bash
+        env:
+          CLAIMCHECK_REF: ${{ inputs.claimcheck-ref }}
+        run: |
+          REPO=Beneficial-AI-Foundation/claimcheck
+          if ! npm install -g "github:${REPO}#${CLAIMCHECK_REF}"; then
+            echo "::warning::npm install from git failed; falling back to clone + npm link"
+            SRC="$RUNNER_TEMP/claimcheck-src"
+            rm -rf "$SRC"
+            git init -q "$SRC"
+            git -C "$SRC" remote add origin "https://github.com/${REPO}.git"
+            git -C "$SRC" fetch -q --depth 1 origin "$CLAIMCHECK_REF"
+            git -C "$SRC" checkout -q FETCH_HEAD
+            (cd "$SRC" && npm ci --omit=dev && npm link)
+          fi
+          command -v claimcheck >/dev/null || { echo "::error::claimcheck is not on PATH after install"; exit 1; }
+
+      - name: Download claimcheck input
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}-input
+          path: ${{ runner.temp }}/claimcheck-input
+
+      # The probe JSON comes from the untrusted job.  claimcheck reads the
+      # source file each declaration names, so drop declarations whose
+      # code-path is absolute or climbs out with '..': only files inside the
+      # downloaded input can be read (and end up in prompts and the report).
+      - name: Check probe JSON
+        id: probe
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.lake-package-directory }}
+        run: |
+          cd "$RUNNER_TEMP/claimcheck-input"
+          PROBE=$(find "${PROJECT%/}/.verilib/probes" -name 'lean_*.json' -type f 2>/dev/null | head -1)
+          if [ -z "$PROBE" ]; then
+            echo "::error::No probe-lean results in the claimcheck input artifact"
+            exit 1
+          fi
+          python3 -I - "$PROBE" <<'EOF'
+          import json, sys
+          path = sys.argv[1]
+          with open(path) as f:
+              envelope = json.load(f)
+          data = envelope.get("data") if isinstance(envelope, dict) else None
+          if not isinstance(data, dict):
+              sys.exit("::error::probe JSON has no 'data' object")
+          dropped = 0
+          for key in list(data):
+              atom = data[key]
+              p = atom.get("code-path", "") if isinstance(atom, dict) else None
+              if not isinstance(p, str) or p.startswith(("/", "\\")) or ":" in p[:3] \
+                      or ".." in p.replace("\\", "/").split("/"):
+                  del data[key]
+                  dropped += 1
+          if dropped:
+              print(f"::warning::Dropped {dropped} declaration(s) whose code-path is outside the project")
+          with open(path, "w") as f:
+              json.dump(envelope, f)
+          EOF
+          echo "path=$PROBE" >> "$GITHUB_OUTPUT"
+
+      - name: Run claimcheck
+        id: run
+        shell: bash
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PROBE: ${{ steps.probe.outputs.path }}
+          PROJECT: ${{ inputs.lake-package-directory }}
+          REQUIREMENTS_FILE: ${{ inputs.requirements-file }}
+          DOCSTRING_REQUIREMENTS: ${{ inputs.docstring-requirements }}
+          INCLUDE: ${{ inputs.include }}
+          THEOREMS: ${{ inputs.theorems }}
+          BUDGET: ${{ inputs.budget }}
+          MAX_DEPTH: ${{ inputs.max-depth }}
+          STOP_AT_FILE: ${{ inputs.stop-at-file }}
+          INFORMALIZE_MODEL: ${{ inputs.informalize-model }}
+          COMPARE_MODEL: ${{ inputs.compare-model }}
+          FAIL_ON_DISPUTED: ${{ inputs.fail-on-disputed }}
+        run: |
+          OUT="$RUNNER_TEMP/claimcheck-report"
+          mkdir -p "$OUT"
+          JSON="$OUT/claimcheck.json"
+          MD="$OUT/claimcheck.md"
+          echo "report-dir=$OUT" >> "$GITHUB_OUTPUT"
+          # Paths below are repo-relative, as they were in the extract job.
+          cd "$RUNNER_TEMP/claimcheck-input"
+
+          # Workflow inputs -> claimcheck CLI flags.  This is the only place
+          # that knows claimcheck's flag names.
+          args=(lean --probe "$PROBE" --project "$PROJECT")
+          if [ "$DOCSTRING_REQUIREMENTS" = "true" ]; then
+            args+=(--docstring-requirements)
+          else
+            args+=(--requirements "$REQUIREMENTS_FILE")
+          fi
+          [ -n "$INCLUDE" ]           && args+=(--include "$INCLUDE")
+          [ -n "$THEOREMS" ]          && args+=(--theorems "$THEOREMS")
+          [ -n "$BUDGET" ]            && args+=(--budget "$BUDGET")
+          [ -n "$MAX_DEPTH" ]         && args+=(--max-depth "$MAX_DEPTH")
+          [ -n "$STOP_AT_FILE" ]      && args+=(--stop-at "$STOP_AT_FILE")
+          [ -n "$INFORMALIZE_MODEL" ] && args+=(--informalize-model "$INFORMALIZE_MODEL")
+          [ -n "$COMPARE_MODEL" ]     && args+=(--compare-model "$COMPARE_MODEL")
+          [ "$FAIL_ON_DISPUTED" = "true" ] && args+=(--fail-on-disputed)
+          args+=(--json "$JSON" --markdown "$MD")
+
+          echo "claimcheck ${args[*]}"
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          set +e
+          claimcheck "${args[@]}"
+          rc=$?
+          set -e
+          echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
+
+          if [ -s "$MD" ]; then
+            cat "$MD" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Claimcheck produced no report (exit code $rc)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          case "$rc" in
+            0) ;;
+            1) echo "::error::claimcheck disputed at least one theorem (fail-on-disputed is set)"; exit 1 ;;
+            *) echo "::error::claimcheck failed with exit code $rc"; exit "$rc" ;;
+          esac
+
+      # Kept for compatibility; verification-comment.yml derives the PR from
+      # workflow_run metadata and only cross-checks this file.
+      - name: Save PR number
+        if: always() && steps.run.outcome != 'skipped' && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          OUT: ${{ steps.run.outputs.report-dir }}
+        run: echo "$PR_NUMBER" > "$OUT/pr-number.txt"
+
+      - name: Upload claimcheck report
+        if: always() && steps.run.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ steps.run.outputs.report-dir }}
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,47 @@
+name: "Claimcheck Comment"
+description: >
+  Build the sticky Claimcheck PR comment from an untrusted claimcheck Markdown
+  report: defang mentions, cross-references, HTML and links, then truncate to
+  fit GitHub's comment size limit.
+author: "Beneficial AI Foundation"
+
+branding:
+  icon: "message-square"
+  color: "blue"
+
+inputs:
+  report-path:
+    description: "Path to the claimcheck Markdown report (claimcheck.md)"
+    required: true
+  output-path:
+    description: "Path for the comment file"
+    required: false
+    default: ".claimcheck-comment.md"
+  run-url:
+    description: "URL of the run that produced the report, linked from the truncation note"
+    required: false
+    default: ""
+  max-chars:
+    description: "Maximum length of the sanitised report, in characters"
+    required: false
+    default: "60000"
+
+outputs:
+  post:
+    description: "'true' when a comment file was written, 'false' when there was no report"
+    value: ${{ steps.prep.outputs.post }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Prepare claimcheck comment
+      id: prep
+      shell: bash
+      env:
+        REPORT: ${{ inputs.report-path }}
+        OUTPUT: ${{ inputs.output-path }}
+        RUN_URL: ${{ inputs.run-url }}
+        MAX_CHARS: ${{ inputs.max-chars }}
+      run: |
+        python3 -I "${{ github.action_path }}/prepare-comment.py" \
+          --report "$REPORT" --output "$OUTPUT" --run-url "$RUN_URL" --max-chars "$MAX_CHARS"

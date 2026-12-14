@@ -1,7 +1,9 @@
 # Self-test workflow for veritooling.
 #
-# Tests the sorry-delta and verification-delta-report actions using
-# synthetic test data. Does not require a Lean environment.
+# Tests the sorry-delta, verification-delta-report and claimcheck-comment
+# actions using synthetic test data, lints the workflows with actionlint, and
+# checks that claimcheck.yml skips cleanly without an API key. Does not require
+# a Lean environment.
 
 name: Self Test
 
@@ -153,3 +155,85 @@ jobs:
           print('PASS')
           "
         shell: bash
+
+  test-claimcheck-comment:
+    name: Test claimcheck-comment action
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create injected report
+        run: |
+          cat > report.md << 'EOF'
+          | `Foo.bar` | **disputed** | none | ping @octocat, see #12 | docstring | no |
+          **Discrepancy:** [x](https://evil.example) <img src=x> www.evil.example
+          EOF
+        shell: bash
+
+      - name: Run claimcheck-comment
+        uses: ./actions/claimcheck-comment
+        id: prep
+        with:
+          report-path: report.md
+          run-url: https://github.com/o/r/actions/runs/1
+
+      - name: Run claimcheck-comment (missing report)
+        uses: ./actions/claimcheck-comment
+        id: missing
+        with:
+          report-path: does-not-exist.md
+          output-path: missing.md
+
+      - name: Verify outputs
+        shell: bash
+        env:
+          POST: ${{ steps.prep.outputs.post }}
+          POST_MISSING: ${{ steps.missing.outputs.post }}
+        run: |
+          cat .claimcheck-comment.md
+          [ "$POST" = "true" ] || { echo "FAIL: expected post=true"; exit 1; }
+          [ "$POST_MISSING" = "false" ] || { echo "FAIL: expected post=false"; exit 1; }
+          [ ! -e missing.md ] || { echo "FAIL: missing report wrote a comment"; exit 1; }
+          grep -q '^## Claimcheck (advisory)' .claimcheck-comment.md || { echo "FAIL: no header"; exit 1; }
+          if grep -qE '(^|[^[:alnum:]])@[[:alnum:]]|(^|[^&])#[0-9]|\]\(|<img|://|www\.' .claimcheck-comment.md; then
+            echo "FAIL: live mention, reference, link or HTML in comment"; exit 1
+          fi
+
+  lint-workflows:
+    name: Lint workflows (actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Also lints the example callers, which are workflows in all but location.
+      - name: Run actionlint
+        uses: docker://rhysd/actionlint:1.7.7
+        with:
+          args: -color .github/workflows/claimcheck.yml .github/workflows/lean-build-audit.yml .github/workflows/verification-comment.yml .github/workflows/self-test.yml .github/workflows/python-tools.yml examples/claimcheck-lean-ci.yml
+
+  # claimcheck.yml without ANTHROPIC_API_KEY must skip the LLM step and pass,
+  # without needing a Lean project.
+  test-claimcheck-no-key:
+    name: Test claimcheck (no API key)
+    uses: ./.github/workflows/claimcheck.yml
+    permissions:
+      contents: read
+    with:
+      docstring-requirements: true
+
+  verify-claimcheck-no-key:
+    name: Verify claimcheck skipped
+    needs: test-claimcheck-no-key
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify outputs
+        shell: bash
+        env:
+          RAN: ${{ needs.test-claimcheck-no-key.outputs.ran }}
+          EXIT_CODE: ${{ needs.test-claimcheck-no-key.outputs.exit-code }}
+        run: |
+          echo "ran=$RAN exit-code=$EXIT_CODE"
+          [ "$RAN" = "false" ] || { echo "FAIL: expected ran=false"; exit 1; }
+          [ -z "$EXIT_CODE" ] || { echo "FAIL: expected empty exit-code"; exit 1; }

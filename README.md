@@ -10,6 +10,7 @@ PR comments, without copying scripts into every repo.
 |----------|---------|
 | [`lean-build-audit.yml`](.github/workflows/lean-build-audit.yml) | Build a Lean project and generate sorry/axiom audit artifacts. |
 | [`verification-comment.yml`](.github/workflows/verification-comment.yml) | Post the verification-delta PR comment from those artifacts. |
+| [`claimcheck.yml`](.github/workflows/claimcheck.yml) | Advisory LLM check that theorem statements match their English requirements ([claimcheck](https://github.com/Beneficial-AI-Foundation/claimcheck)). |
 
 See [`.github/workflows/README.md`](.github/workflows/README.md) for how the
 reports are generated and how to wire these into your project. More workflows
