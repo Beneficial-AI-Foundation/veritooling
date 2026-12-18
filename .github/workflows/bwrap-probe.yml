@@ -40,8 +40,9 @@ jobs:
           echo 'leanprover/lean4:v4.37.0' > lean-toolchain
           printf 'name = "probe"\ndefaultTargets = ["Probe"]\n\n[[lean_lib]]\nname = "Probe"\n' > lakefile.toml
           echo 'theorem Probe.clean (a b : Prop) (h : a ↔ b) : a = b := propext h' > Probe.lean
+          echo '{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [], "name": "probe", "lakeDir": ".lake", "fixedToolchain": false}' > lake-manifest.json
 
-      - name: Build (writes lake-manifest.json)
+      - name: Build
         uses: leanprover/lean-action@v1
         with:
           lake-package-directory: probe
