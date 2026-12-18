@@ -1,0 +1,83 @@
+# Probe: does bubblewrap, and thus `lake check`, work on GitHub's Ubuntu runners?
+#
+# Throwaway workflow. It runs on a push to the branch test/bwrap-probe only.
+# Each job records the user namespace settings, then tries bwrap and
+# `lake check` first as the runner is, then after the usual workaround
+# (`sysctl kernel.apparmor_restrict_unprivileged_userns=0`).
+
+name: bwrap probe
+
+on:
+  push:
+    branches: [test/bwrap-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: System info
+        run: |
+          head -3 /etc/os-release
+          uname -r
+          for k in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces; do
+            sysctl "$k" 2>&1 || true
+          done
+          command -v bwrap || echo "bwrap is not preinstalled"
+
+      - name: Install bubblewrap
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap && bwrap --version
+
+      - name: Tiny Lean project
+        run: |
+          mkdir probe && cd probe
+          echo 'leanprover/lean4:v4.37.0' > lean-toolchain
+          printf 'name = "probe"\ndefaultTargets = ["Probe"]\n\n[[lean_lib]]\nname = "Probe"\n' > lakefile.toml
+          echo 'theorem Probe.clean (a b : Prop) (h : a ↔ b) : a = b := propext h' > Probe.lean
+
+      - name: Build (writes lake-manifest.json)
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: probe
+          build: true
+          test: false
+          lint: false
+          use-mathlib-cache: false
+
+      - name: bwrap, runner as is
+        id: bwrap_plain
+        continue-on-error: true
+        run: bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true && echo "bwrap OK"
+
+      - name: lake check, runner as is
+        id: check_plain
+        continue-on-error: true
+        working-directory: probe
+        run: lake check
+
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "sysctl not present"
+
+      - name: bwrap, after sysctl
+        id: bwrap_sysctl
+        continue-on-error: true
+        run: bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true && echo "bwrap OK"
+
+      - name: lake check, after sysctl
+        id: check_sysctl
+        continue-on-error: true
+        working-directory: probe
+        run: lake check
+
+      - name: Summary
+        run: |
+          echo "| ${{ matrix.os }} | as is | after sysctl |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| bwrap | ${{ steps.bwrap_plain.outcome }} | ${{ steps.bwrap_sysctl.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| lake check | ${{ steps.check_plain.outcome }} | ${{ steps.check_sysctl.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
